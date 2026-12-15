@@ -1,15 +1,16 @@
-# Môi trường ảo — 16MB, máy ai người nấy tự tạo
+# Local virtual environment
 venv/
 
-# Bí mật — TUYỆT ĐỐI không đưa lên GitHub
+# Secrets (Telegram token and chat id) - never commit
 .env
 
-# Trí nhớ lúc chạy — thay đổi mỗi lần chạy, không phải mã nguồn
+# Runtime state, changes on every run
 state.json
 
-# File tạm Python sinh ra
+# Python cache
 __pycache__/
 *.pyc
+.pytest_cache/
 
-# Rác của macOS
+# macOS
 .DS_Store

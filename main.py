@@ -14,17 +14,21 @@ MIN_RATIO = 0.5
 MAX_PAGES = 20
 REQUEST_DELAY_SECONDS = 1
 EVENTS_PER_MESSAGE = 10
-USER_AGENT = "TCGWatch/0.1 (+https://github.com/Duongtom/product-tracking-system) personal stock notifier"
+USER_AGENT = "ProductTrackingSystem/1.0 (+https://github.com/Duongtom/product-tracking-system)"
 
 # We only watch JB Hi-Fi. It runs on Shopify but disables per-collection
 # products.json, so we fetch through its UCP catalogue search (the agent API
 # documented at https://www.jbhifi.com.au/agents.md).
+# The search term is configurable: set SEARCH_TERM (for example in the workflow
+# or a local .env file). It defaults to "pokemon".
+SEARCH_TERM = os.getenv("SEARCH_TERM", "pokemon").strip().lower()
+
 SOURCES = [
     {
         "id": "jbhifi",
         "name": "JB Hi-Fi",
         "base_url": "https://www.jbhifi.com.au",
-        "query": "pokemon",
+        "query": SEARCH_TERM,
     },
 ]
 
@@ -36,11 +40,11 @@ JBHIFI_UCP_ENDPOINT = "https://www.jbhifi.com.au/api/ucp/mcp"
 JBHIFI_UCP_PROFILE = "https://www.jbhifi.com.au/.well-known/ucp"
 UCP_PAGE_SIZE = 250
 
-# The search already scopes results to Pokémon; we keep only titles that really
-# mention it (drops the odd unrelated item the search ranks at the tail).
+# The search already scopes results to the search term; we keep only titles that
+# really mention it (drops the odd unrelated item the search ranks at the tail).
 # "pokemon" also matches "Pokémon" because we strip accents before comparing.
-# EXCLUDE_KEYWORDS is empty on purpose: alert on every new Pokémon product.
-KEYWORDS = ["pokemon"]
+# EXCLUDE_KEYWORDS is empty on purpose: alert on every matching product.
+KEYWORDS = [SEARCH_TERM]
 EXCLUDE_KEYWORDS = []
 
 
@@ -53,13 +57,15 @@ def strip_accents(text):
     return result
 
 
-def matches_keywords(title):
+def matches_keywords(title, keywords=None, exclude=None):
+    keywords = KEYWORDS if keywords is None else keywords
+    exclude = EXCLUDE_KEYWORDS if exclude is None else exclude
     clean = strip_accents(title).lower()
-    for keyword in EXCLUDE_KEYWORDS:
-        if keyword in clean:
+    for keyword in exclude:
+        if strip_accents(keyword).lower() in clean:
             return False
-    for keyword in KEYWORDS:
-        if keyword in clean:
+    for keyword in keywords:
+        if strip_accents(keyword).lower() in clean:
             return True
     return False
 
@@ -196,77 +202,86 @@ def describe(kind, item):
     return f"{kind} [{item['source']}]\n{item['title']}\n${item['price']}\n{item['url']}"
 
 
-current = {}
-failed_sources = []
-
-for source in SOURCES:
-    try:
-        products = fetch_products(source)
-    except Exception as error:
-        print(f"FAILED {source['name']}: {error}")
-        failed_sources.append(source["name"])
-        continue
-
-    kept = 0
+def to_items(source, products):
+    """Keep matching products and reshape them as {key: item} for comparison."""
+    items = {}
     for product in products:
         if not matches_keywords(product["title"]):
             continue
         variant = product["variants"][0]
         key = f"{source['id']}:{product['id']}"
-        current[key] = {
+        items[key] = {
             "source": source["name"],
             "title": product["title"],
             "price": variant["price"],
             "available": variant["available"],
             "url": f"{source['base_url']}/products/{product['handle']}",
         }
-        kept += 1
-    print(f"{source['name']}: fetched {len(products)}, matched {kept}")
+    return items
 
-previous = load_previous()
-events = []
-should_save = True
 
-if failed_sources:
-    warning = f"HEALTH: sources failed: {', '.join(failed_sources)}. State not saved."
-    print(warning)
-    send_telegram(warning)
-    should_save = False
-elif looks_broken(current, previous):
-    warning = f"HEALTH: got {len(current)} products, expected around {len(previous)}. State not saved."
-    print(warning)
-    send_telegram(warning)
-    should_save = False
-elif not previous:
-    print(f"First run - remembering {len(current)} products. No alerts.")
-else:
-    # Which sources did the saved state already know about? A product can only
-    # be "new" relative to a source we have seen before. When a source appears
-    # for the first time (e.g. we just switched the watch list over to JB Hi-Fi),
-    # we remember its products this run without firing an alert for each one,
-    # so adding a source never dumps hundreds of "NEW" messages at once.
+def find_events(current, previous):
+    """Compare this run with the saved state and list NEW and BACK IN STOCK alerts.
+
+    A product can only be "new" relative to a source we have seen before. When a
+    source appears for the first time, its products are remembered without an
+    alert, so adding a source never sends hundreds of "NEW" messages at once."""
+    events = []
     previous_sources = {key.split(":", 1)[0] for key in previous}
-    for key in current:
-        current_item = current[key]
-        source_id = key.split(":", 1)[0]
-        if source_id not in previous_sources:
+    for key, current_item in current.items():
+        if key.split(":", 1)[0] not in previous_sources:
             continue
         if key not in previous:
             events.append(describe("NEW", current_item))
-        else:
-            previous_item = previous[key]
-            if not previous_item["available"] and current_item["available"]:
-                events.append(describe("BACK IN STOCK", current_item))
+        elif not previous[key]["available"] and current_item["available"]:
+            events.append(describe("BACK IN STOCK", current_item))
+    return events
 
-    for event in events:
-        print(event.replace("\n", " | "))
-    print(f"Done. {len(events)} events.")
 
-    if events:
-        should_save = send_events(events)
+def main():
+    current = {}
+    failed_sources = []
 
-if should_save:
-    with open("state.json", "w") as f:
-        json.dump(current, f, indent=2, ensure_ascii=False)
-else:
-    print("State not saved - will retry next run")
+    for source in SOURCES:
+        try:
+            products = fetch_products(source)
+        except Exception as error:
+            print(f"FAILED {source['name']}: {error}")
+            failed_sources.append(source["name"])
+            continue
+        items = to_items(source, products)
+        current.update(items)
+        print(f"{source['name']}: fetched {len(products)}, matched {len(items)}")
+
+    previous = load_previous()
+    should_save = True
+
+    if failed_sources:
+        warning = f"HEALTH: sources failed: {', '.join(failed_sources)}. State not saved."
+        print(warning)
+        send_telegram(warning)
+        should_save = False
+    elif looks_broken(current, previous):
+        warning = f"HEALTH: got {len(current)} products, expected around {len(previous)}. State not saved."
+        print(warning)
+        send_telegram(warning)
+        should_save = False
+    elif not previous:
+        print(f"First run - remembering {len(current)} products. No alerts.")
+    else:
+        events = find_events(current, previous)
+        for event in events:
+            print(event.replace("\n", " | "))
+        print(f"Done. {len(events)} events.")
+        if events:
+            should_save = send_events(events)
+
+    if should_save:
+        with open("state.json", "w") as f:
+            json.dump(current, f, indent=2, ensure_ascii=False)
+    else:
+        print("State not saved - will retry next run")
+
+
+if __name__ == "__main__":
+    main()
